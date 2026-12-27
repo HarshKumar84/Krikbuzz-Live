@@ -105,22 +105,57 @@ export async function createApp({ interval = 2500 } = {}) {
     b.highlights = highlights;
     publish({ type: "summary", innings: b.innings, highlights });
   }
-  const report = (e) => console.error("Background task:", e.name);
+  const report = (e) =>
+    console.error("Background task:", e.name, e.code ?? "");
   let unsettled = latest;
-  async function tick(event) {
+  async function tick(event, retries = 0) {
     if (unsettled) {
       await settle(unsettled);
       unsettled = null;
     }
     const b = delivery(latest, event);
     b.commentary = ai.fallback(b);
-    await Ball.create({
-      matchId,
-      seq: b.seq,
-      innings: b.innings,
-      end: b.end,
-      data: b,
-    });
+    try {
+      await Ball.create({
+        matchId,
+        seq: b.seq,
+        innings: b.innings,
+        end: b.end,
+        data: b,
+      });
+    } catch (e) {
+      if (e.code === 11000) {
+        const recent = await Ball.findOne({ matchId }).sort({ seq: -1 }).lean();
+        const prevSeq = latest?.seq || 0;
+        if (recent?.data && recent.data.seq > prevSeq) {
+          const gap = recent.data.seq - prevSeq;
+          const missed =
+            gap <= 50
+              ? await Ball.find({
+                  matchId,
+                  seq: { $gt: prevSeq, $lte: recent.data.seq },
+                })
+                  .sort({ seq: 1 })
+                  .lean()
+              : [recent];
+          latest = recent.data;
+          for (const row of missed) publish(row.data);
+          let settledAny = false;
+          for (const row of missed) {
+            if (row.data.complete || row.data.end) {
+              await settle(row.data);
+              settledAny = true;
+            }
+          }
+          if (settledAny)
+            publish({ type: "leaderboard", leaderboard: await board() });
+          if (event !== undefined && retries < 2)
+            return tick(event, retries + 1);
+          return latest;
+        }
+      }
+      throw e;
+    }
     latest = b;
     publish(b);
     if (ai.configured()) enrich(b).catch(report);
@@ -243,7 +278,7 @@ export async function createApp({ interval = 2500 } = {}) {
   }
   app.post(prefix + "/simulate", checkMatch, auth, async (req, res) => {
     ensure(req.user.role === "admin", 403, "Admin only.");
-    res.json(await serialize(() => tick()));
+    res.json(await serialize(() => tick(undefined, 0)));
   });
   app.get(prefix + "/predictions", checkMatch, auth, async (req, res) =>
     res.json({
