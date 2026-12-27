@@ -39,7 +39,9 @@ function since(req) {
   );
   return Number(s);
 }
-export async function createApp({ interval = 2500 } = {}) {
+export async function createApp({
+  interval = Math.max(500, Number(process.env.BALL_INTERVAL_MS) || 2500),
+} = {}) {
   const app = express(),
     server = createServer(app);
   if (process.env.TRUST_PROXY)
